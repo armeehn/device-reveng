@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Car ingest: a small resumable upload service for road-noise captures and diag logs.
+"""Car ingest: a small resumable upload service for road-noise captures, diag logs and saved
+dashcam clips.
 
 The head unit reaches it over the estate's WireGuard tailnet only. There is no password:
 the caller's tailnet identity is the credential. Every request asks the local tailscaled
@@ -8,6 +9,7 @@ the caller's tailnet identity is the credential. Every request asks the local ta
     car (tag:car) ──tailnet──► ingest :8797 ──► <noise root>/<day>/<id>.wav + .json
                                     │              <noise root>/index.jsonl
                                     │          ──► <diag root>/<day>/<device>/<name>
+                                    │          ──► <dashcam root>/<day>/<time>_<number>/front.mkv
                                     ├─ GET /v1/models/** read-only from <models root>
                                     └─ GET /v1/releases/** the APKs the car may install
 
@@ -25,8 +27,9 @@ after a reboot, and a resume needs no server-issued id:
     GET   /v1/releases/os/<version>/payload.bin  an OS payload for update_engine, Range supported
     GET   /v1/health
 
-A file reaches the share only after its sha256 matches. Partials live in the state dir,
-never on the share. Python stdlib only.
+A file reaches its folder only after its sha256 matches. Partials live in the state dir, never
+on the share. Only a clip's partial, up to 1 GB, waits in <dashcam root>/.partial: the state dir
+is on the system's drive. Python stdlib only.
 """
 import argparse
 import base64
@@ -48,10 +51,11 @@ import urllib.parse
 
 import apkinfo
 
-KINDS = ("road-noise", "diag")
+KINDS = ("road-noise", "diag", "dashcam")
 
-# Per-file ceilings. A 30 s capture is 2.9 MB; a log ring file is a few MB.
-MAX_BYTES = {"road-noise": 64 * 1024 * 1024, "diag": 32 * 1024 * 1024}
+# Per-file ceilings. A 30 s capture is 2.9 MB; a log ring file is a few MB. A camera's minute is
+# 60 MB in H.265, and about 300 MB as the plain MJPEG a box without an encoder writes.
+MAX_BYTES = {"road-noise": 64 * 1024 * 1024, "diag": 32 * 1024 * 1024, "dashcam": 1024 * 1024 * 1024}
 MAX_CHUNK = 8 * 1024 * 1024
 MAX_JSON = 64 * 1024
 
@@ -62,6 +66,14 @@ WAV_BITS = 16
 WAV_PCM = 1
 SIDECAR_REQUIRED = ("schema", "started_at", "duration_s", "sample_rate", "channels", "source")
 SIDECAR_SCHEMA = "road-noise/1"
+
+# A saved dashcam minute, by its folder's name in the car (helm, helmd/clips.py), and its files.
+CLIP_RE = re.compile(r"^(\d{6,})_(\d{4}-\d\d-\d\d)T(\d\d-\d\d-\d\d)$", re.ASCII)
+CLIP_FILE_RE = re.compile(r"^(?:(?:front|rear|left|right)(?:-\d+)?\.mkv|track\.jsonl)$", re.ASCII)
+CLIP_WHY = ("button", "voice", "brake", "knock")
+CLIP_PARTIAL = ".partial"
+CLIP_PARTIAL_DAYS = 30
+DAY_S = 24 * 60 * 60
 
 ID_HEX = 16
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -105,7 +117,9 @@ IP_FREEBIND = 15
 class Config:
     def __init__(self, noise_root, diag_root, models_root, state_dir, host, port,
                  allowed_tags=("tag:car",), daily_device_bytes=1024 * 1024 * 1024,
-                 min_free_bytes=20 * 1024 * 1024 * 1024, releases_root=None, suite_root=None):
+                 min_free_bytes=20 * 1024 * 1024 * 1024, releases_root=None, suite_root=None,
+                 dashcam_root=None, daily_dashcam_bytes=100 * 1024 * 1024 * 1024,
+                 min_free_dashcam_bytes=300 * 1024 * 1024 * 1024):
         self.noise_root = noise_root
         self.diag_root = diag_root
         self.models_root = models_root
@@ -117,6 +131,9 @@ class Config:
         self.min_free_bytes = min_free_bytes
         self.releases_root = releases_root
         self.suite_root = suite_root
+        self.dashcam_root = dashcam_root
+        self.daily_dashcam_bytes = daily_dashcam_bytes
+        self.min_free_dashcam_bytes = min_free_dashcam_bytes
 
 
 class Peer:
@@ -195,6 +212,17 @@ def check_sidecar(meta):
         raise Refused(HTTP_BAD, f"sidecar schema must be {SIDECAR_SCHEMA}")
 
 
+def check_clip(name, meta):
+    """Refuse anything but one of a dashcam minute's own files."""
+    minute = meta.get("minute") if isinstance(meta, dict) else None
+    if not isinstance(minute, str) or not CLIP_RE.match(minute):
+        raise Refused(HTTP_BAD, "meta.minute must look like 000041_2026-12-22T20-14-00")
+    if meta.get("why") not in CLIP_WHY:
+        raise Refused(HTTP_BAD, f"meta.why must be one of {', '.join(CLIP_WHY)}")
+    if not isinstance(name, str) or not CLIP_FILE_RE.match(name):
+        raise Refused(HTTP_BAD, "a clip is <camera>.mkv or track.jsonl")
+
+
 class Store:
     """Partials, completion markers, quotas and placement on the share."""
 
@@ -203,20 +231,29 @@ class Store:
         self.lock = threading.Lock()
         for sub in ("partial", "done", "usage"):
             os.makedirs(os.path.join(cfg.state_dir, sub), exist_ok=True)
+        if cfg.dashcam_root:
+            os.makedirs(self._partials("dashcam"), exist_ok=True)
 
     # --- paths -------------------------------------------------------------------------
 
+    def _partials(self, kind):
+        if kind == "dashcam" and self.cfg.dashcam_root:
+            return os.path.join(self.cfg.dashcam_root, CLIP_PARTIAL)
+        return os.path.join(self.cfg.state_dir, "partial")
+
     def _part(self, kind, sha):
-        return os.path.join(self.cfg.state_dir, "partial", f"{kind}-{sha}.part")
+        return os.path.join(self._partials(kind), f"{kind}-{sha}.part")
 
     def _meta(self, kind, sha):
-        return os.path.join(self.cfg.state_dir, "partial", f"{kind}-{sha}.json")
+        return os.path.join(self._partials(kind), f"{kind}-{sha}.json")
 
     def _done(self, kind, sha):
         return os.path.join(self.cfg.state_dir, "done", f"{kind}-{sha}")
 
-    def _usage(self, device, day):
-        return os.path.join(self.cfg.state_dir, "usage", f"{safe_name(device)}-{day}")
+    def _usage(self, device, day, kind):
+        # Clips are counted apart: one saved clip is as much as a whole day of the rest.
+        own = "-dashcam" if kind == "dashcam" else ""
+        return os.path.join(self.cfg.state_dir, "usage", f"{safe_name(device)}-{day}{own}")
 
     # --- state -------------------------------------------------------------------------
 
@@ -238,15 +275,15 @@ class Store:
         with open(self._done(kind, sha)) as f:
             return json.load(f)
 
-    def used_today(self, device):
-        path = self._usage(device, utc_now().strftime("%Y-%m-%d"))
+    def used_today(self, device, kind):
+        path = self._usage(device, utc_now().strftime("%Y-%m-%d"), kind)
         if not os.path.exists(path):
             return 0
         with open(path) as f:
             return int(f.read().strip() or 0)
 
-    def _charge(self, device, n):
-        path = self._usage(device, utc_now().strftime("%Y-%m-%d"))
+    def _charge(self, device, n, kind):
+        path = self._usage(device, utc_now().strftime("%Y-%m-%d"), kind)
         with open(path, "a+") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             f.seek(0)
@@ -254,6 +291,25 @@ class Store:
             f.seek(0)
             f.truncate()
             f.write(str(total))
+
+    def _limits(self, kind):
+        """(folder, bytes a device may send a day, bytes that must stay free) for one kind."""
+        if kind == "dashcam":
+            return self.cfg.dashcam_root, self.cfg.daily_dashcam_bytes, self.cfg.min_free_dashcam_bytes
+        root = self.cfg.noise_root if kind == "road-noise" else self.cfg.diag_root
+        return root, self.cfg.daily_device_bytes, self.cfg.min_free_bytes
+
+    def _sweep(self):
+        """Drop clip partials that no car has touched for a month. A car that still has the clip
+        starts it again."""
+        folder = self._partials("dashcam")
+        oldest = time.time() - CLIP_PARTIAL_DAYS * DAY_S
+        for upload in {os.path.splitext(name)[0] for name in os.listdir(folder)}:
+            files = [p for p in (os.path.join(folder, upload + ext) for ext in (".part", ".json"))
+                     if os.path.exists(p)]
+            if all(os.path.getmtime(p) < oldest for p in files):
+                for p in files:
+                    os.remove(p)
 
     # --- operations --------------------------------------------------------------------
 
@@ -270,6 +326,10 @@ class Store:
         meta = req.get("meta") or {}
         if kind == "road-noise":
             check_sidecar(meta)
+        if kind == "dashcam":
+            if not self.cfg.dashcam_root:
+                raise Refused(HTTP_NOT_FOUND, "no dashcam storage on this server")
+            check_clip(req.get("name"), meta)
 
         with self.lock:
             st = self.status(kind, sha)
@@ -277,18 +337,20 @@ class Store:
                 return HTTP_OK, st[0], st[2]
 
             # Quotas apply to new uploads only, so a resume never gets stuck behind them.
-            if self.used_today(peer.name) + size > self.cfg.daily_device_bytes:
+            root, daily_bytes, floor_bytes = self._limits(kind)
+            if self.used_today(peer.name, kind) + size > daily_bytes:
                 raise Refused(HTTP_QUOTA, "daily quota for this device is used up")
-            root = self.cfg.noise_root if kind == "road-noise" else self.cfg.diag_root
-            if shutil.disk_usage(root).free - size < self.cfg.min_free_bytes:
+            if shutil.disk_usage(root).free - size < floor_bytes:
                 raise Refused(HTTP_NO_SPACE, "share is below its free-space floor")
+            if kind == "dashcam":
+                self._sweep()
 
             rec = {"kind": kind, "sha256": sha, "size": size, "name": safe_name(req.get("name")),
                    "meta": meta, "device": peer.name, "created_at": iso(utc_now())}
             open(self._part(kind, sha), "wb").close()
             with open(self._meta(kind, sha), "w") as f:
                 json.dump(rec, f)
-            self._charge(peer.name, size)
+            self._charge(peer.name, size, kind)
             return HTTP_CREATED, 0, False
 
     def append(self, kind, sha, offset, body):
@@ -338,14 +400,19 @@ class Store:
         day = now.strftime("%Y-%m-%d")
         if kind == "road-noise":
             row = self._place_noise(rec, part, day, now, duration)
+        elif kind == "dashcam":
+            row = self._place_clip(rec, part, now)
         else:
             row = self._place_diag(rec, part, day, now)
 
         done = dict(row, bytes=rec["size"])
-        with open(self._done(kind, sha), "w") as f:
-            json.dump(done, f)
+        self._mark_done(kind, sha, done)
         self._forget(kind, sha)
         return done
+
+    def _mark_done(self, kind, sha, done):
+        with open(self._done(kind, sha), "w") as f:
+            json.dump(done, f)
 
     def _publish(self, src, dest):
         """Copy into the destination folder under a dot name, then rename: never half a file."""
@@ -394,6 +461,27 @@ class Store:
         row = {"path": rel, "sha256": rec["sha256"], "bytes": rec["size"], "device": rec["device"],
                "received_at": iso(now), "name": rec["name"]}
         self._append_index(self.cfg.diag_root, row)
+        return row
+
+    def _place_clip(self, rec, part, now):
+        """<day>/<time>_<number>/front.mkv: the day and the time the car wrote on the minute."""
+        number, day, clock = CLIP_RE.match(rec["meta"]["minute"]).groups()
+        folder = f"{day}/{clock}_{number}"
+        rel = f"{folder}/{rec['name']}"
+        dest = os.path.join(self.cfg.dashcam_root, rel)
+        if os.path.exists(dest) and not os.path.samefile(part, dest):
+            stem, ext = os.path.splitext(rec["name"])
+            rel = f"{folder}/{stem}-{rec['sha256'][:8]}{ext}"
+            dest = os.path.join(self.cfg.dashcam_root, rel)
+
+        # A second name for the same bytes: nothing is written twice, and a stop before the
+        # marker is written leaves the partial whole.
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if not os.path.exists(dest):
+            os.link(part, dest)
+        row = {"path": rel, "sha256": rec["sha256"], "bytes": rec["size"], "device": rec["device"],
+               "received_at": iso(now), "minute": rec["meta"]["minute"], "why": rec["meta"]["why"]}
+        self._append_index(self.cfg.dashcam_root, row)
         return row
 
     # --- reads -------------------------------------------------------------------------
@@ -570,6 +658,7 @@ def tailnet_whois(socket_path, binary="tailscale"):
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "car-ingest/1"
     protocol_version = "HTTP/1.1"
+    timeout = 600       # a car that drove off in the middle of a chunk never says so
 
     # --- plumbing ----------------------------------------------------------------------
 
@@ -641,7 +730,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         store = self.server.store
         if parts == ["v1", "health"]:
             free = shutil.disk_usage(self.server.cfg.noise_root).free
-            return self._send(HTTP_OK, {"ok": True, "free_bytes": free, "device": self.peer.name})
+            return self._send(HTTP_OK, {"ok": True, "free_bytes": free, "device": self.peer.name,
+                                        "dashcam": bool(self.server.cfg.dashcam_root)})
         if parts == ["v1", "wants"]:
             return self._send(HTTP_OK, store.wants())
         if parts[:2] == ["v1", "models"] and len(parts) > 2:
@@ -777,6 +867,9 @@ def main():
     ap.add_argument("--min-free-gb", type=int, default=20)
     ap.add_argument("--releases-root", help="launcher and car service APKs (rav4 publish)")
     ap.add_argument("--suite-root", help="suite APKs, one per package")
+    ap.add_argument("--dashcam-root", help="saved dashcam clips; without it the server takes none")
+    ap.add_argument("--daily-dashcam-gb", type=int, default=100)
+    ap.add_argument("--min-free-dashcam-gb", type=int, default=300)
     a = ap.parse_args()
     if a.host in ("0.0.0.0", "::", ""):
         ap.error("bind the tailnet address only")
@@ -785,7 +878,10 @@ def main():
                  allowed_tags=a.allow_tag or ["tag:car"],
                  daily_device_bytes=a.daily_device_mb * 1024 * 1024,
                  min_free_bytes=a.min_free_gb * 1024 * 1024 * 1024,
-                 releases_root=a.releases_root, suite_root=a.suite_root)
+                 releases_root=a.releases_root, suite_root=a.suite_root,
+                 dashcam_root=a.dashcam_root,
+                 daily_dashcam_bytes=a.daily_dashcam_gb * 1024 * 1024 * 1024,
+                 min_free_dashcam_bytes=a.min_free_dashcam_gb * 1024 * 1024 * 1024)
     srv = serve(cfg, tailnet_whois(a.tailscale_socket))
     print(f"car-ingest on {a.host}:{a.port} for {sorted(cfg.allowed_tags)}", flush=True)
     srv.serve_forever()

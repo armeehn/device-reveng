@@ -14,6 +14,9 @@ Nothing leaves the car except road noise with speech removed (the launcher's
  │ tailscaled, userspace,        │ ───────────────▶ │   road-noise/<day>/<id>.wav+json │
  │ --shields-up                  │                  │   car-diag/<day>/<node>/<file>   │
  │ (riposte-uplink.sh, init)     │ ◀─────────────── │   models/** (read-only)          │
+ └───────────────────────────────┘                  │                                  │
+ ┌───────────────────────────────┐                  │                                  │
+ │ Helm: saved dashcam clips     │ ───────────────▶ │   dashcam/<day>/<time>_<number>/ │
  └───────────────────────────────┘                  └──────────────────────────────────┘
 ```
 
@@ -73,12 +76,27 @@ the server:
 | `GET /v1/releases/os/<version>/payload.bin` | one OS payload for update_engine, `Range` supported |
 
 Kinds: `road-noise` (48 kHz mono PCM16 WAV plus a `road-noise/1` sidecar in `meta`) and
-`diag` (any file). Limits: 64 MB per capture, 32 MB per log file, 8 MB per chunk, 1 GB per
-node per day, and a free-space floor on the share. A file is copied into place under a dot
+`diag` (any file) and `dashcam` (below). Limits: 64 MB per capture, 32 MB per log file, 8 MB
+per chunk, 1 GB per node per day, and a free-space floor on the share. A file is copied into place under a dot
 name and renamed, so a reader never sees half of one. Then a line goes into `index.jsonl`.
 
 The client deletes its local copy only after a `complete` answer whose sha256 equals its
 own.
+
+## Dashcam clips
+
+A car computer with a dashcam sends the minutes its driver saved. `name` is `front.mkv`,
+`rear.mkv`, `left.mkv`, `right.mkv` (or `front-2.mkv`) or `track.jsonl`, and `meta` is
+`{"minute": "000041_2026-12-22T20-14-00", "why": "button"}`, with `voice`, `brake` or `knock`
+as the other reasons. The file above lands in `2026-12-22/20-14-00_000041/`.
+
+- Up to 1 GB per file. Clips have their own limits: `--daily-dashcam-gb` (100) and
+  `--min-free-dashcam-gb` (300). When the share has less than that free, no clip is taken and
+  everything else still is.
+- The partial waits in `<dashcam root>/.partial`, not in the state folder, which is on the
+  system's drive. One that no car has touched for 30 days is removed.
+- A clip deleted on the server stays deleted: its address is still known as complete.
+- Without `--dashcam-root` the server takes no clips. `GET /v1/health` says which it is.
 
 ## Releases
 
@@ -112,7 +130,7 @@ names another version, is still being copied and is left out.
 ## Tests
 
 - `python3 -m unittest -v` in this folder: the server end to end on localhost with a fake
-  `whois`. It covers resume, conflicts, verify, quotas, identity, wants and models, and
+  `whois`. It covers resume, conflicts, verify, quotas, identity, clips, wants and models, and
   (`test_releases.py`, on APKs built byte by byte) the release manifest and its files.
 - `os/test-uplink.sh`: the init script with fakes for the device. It covers the owner gate,
   the sha256 pin, the daemon flags, and that the key file goes only after a login.
