@@ -66,8 +66,10 @@ class Harness(unittest.TestCase):
             port=0,
             daily_device_bytes=10 * 1024 * 1024,
             min_free_bytes=0,
+            dashcam_root=os.path.join(self.tmp, "dashcam"),
+            min_free_dashcam_bytes=0,
         )
-        for d in (self.cfg.noise_root, self.cfg.diag_root, self.cfg.models_root):
+        for d in (self.cfg.noise_root, self.cfg.diag_root, self.cfg.models_root, self.cfg.dashcam_root):
             os.makedirs(d)
         whois = lambda ip: ingest.Peer("rav4", list(self.tags)) if ip == CAR_IP else None
         self.server = ingest.serve(self.cfg, whois)
@@ -265,6 +267,108 @@ class UploadTest(Harness):
         self.upload(b"second\n", kind="diag", meta={}, name="kmsg.log")
         paths = [r["path"] for r in self.index(self.cfg.diag_root)]
         self.assertEqual(2, len(set(paths)))
+
+
+class DashcamTest(Harness):
+
+    MINUTE = "000041_2026-12-22T20-14-00"
+
+    def clip(self, blob, name="front.mkv", **meta):
+        return self.upload(blob, kind="dashcam", name=name, meta={"minute": self.MINUTE, "why": "button", **meta})
+
+    def refused(self, name="front.mkv", **meta):
+        status, _, body = self.create(b"video", kind="dashcam", name=name,
+                                      meta={"minute": self.MINUTE, "why": "button", **meta})
+        self.assertEqual([], self.index(self.cfg.dashcam_root))
+        return status, body
+
+    def test_a_minute_lands_in_one_folder_by_day_and_time(self):
+        self.assertEqual(200, self.clip(b"front video")[0])
+        self.assertEqual(200, self.clip(b"a track", name="track.jsonl")[0])
+
+        folder = os.path.join(self.cfg.dashcam_root, "2026-12-22", "20-14-00_000041")
+        self.assertEqual(["front.mkv", "track.jsonl"], sorted(os.listdir(folder)))
+        with open(os.path.join(folder, "front.mkv"), "rb") as f:
+            self.assertEqual(b"front video", f.read())
+        row = self.index(self.cfg.dashcam_root)[0]
+        self.assertEqual(("2026-12-22/20-14-00_000041/front.mkv", "button", "rav4"),
+                         (row["path"], row["why"], row["device"]))
+
+    def test_partials_stay_off_the_state_drive(self):
+        # A minute of video is up to 1 GB, and the state folder is on the system's drive.
+        blob = b"v" * 5000
+        self.create(blob, kind="dashcam", name="front.mkv", meta={"minute": self.MINUTE, "why": "voice"})
+        self.patch(blob, 0, 2000, kind="dashcam")
+        self.assertEqual([], os.listdir(os.path.join(self.cfg.state_dir, "partial")))
+        status, headers, _ = self.call("HEAD", f"/v1/uploads/dashcam/{sha(blob)}")
+        self.assertEqual((200, "2000"), (status, headers["Upload-Offset"]))
+
+        self.assertEqual(200, self.patch(blob, 2000, 5000, kind="dashcam")[0])
+        self.assertEqual([], os.listdir(os.path.join(self.cfg.dashcam_root, ".partial")))
+
+    def test_a_stop_before_the_marker_is_finished_by_an_empty_chunk(self):
+        # The service died after the clip was in place and before it was marked done.
+        blob = b"whole video"
+        self.create(blob, kind="dashcam", name="front.mkv", meta={"minute": self.MINUTE, "why": "button"})
+        real, self.server.store._mark_done = self.server.store._mark_done, lambda *_: 1 / 0
+        with self.assertRaises((OSError, http.client.HTTPException)):
+            self.patch(blob, 0, 100, kind="dashcam")
+        self.server.store._mark_done = real
+
+        status, _, body = self.create(blob, kind="dashcam", name="front.mkv",
+                                      meta={"minute": self.MINUTE, "why": "button"})
+        self.assertEqual((200, len(blob), False), (status, body["offset"], body["complete"]))
+        status, _, body = self.patch(blob, len(blob), 100, kind="dashcam")
+        self.assertEqual((200, "2026-12-22/20-14-00_000041/front.mkv"), (status, body["path"]))
+
+    def test_a_clip_deleted_at_home_stays_deleted(self):
+        self.clip(b"front video")
+        shutil.rmtree(os.path.join(self.cfg.dashcam_root, "2026-12-22"))
+        status, _, body = self.create(b"front video", kind="dashcam", name="front.mkv",
+                                      meta={"minute": self.MINUTE, "why": "button"})
+        self.assertEqual((200, True), (status, body["complete"]))
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.dashcam_root, "2026-12-22")))
+
+    def test_the_same_minute_and_name_with_other_video_keeps_both(self):
+        # A new drive in the car counts from 1 again.
+        self.clip(b"one")
+        self.clip(b"two")
+        self.assertEqual(2, len({r["path"] for r in self.index(self.cfg.dashcam_root)}))
+
+    def test_only_a_minutes_own_files_are_taken(self):
+        self.assertEqual(400, self.refused(name="../../authorized_keys")[0])
+        self.assertEqual(400, self.refused(name="front.exe")[0])
+        self.assertEqual(400, self.refused(minute="../../2026")[0])
+        self.assertEqual(400, self.refused(why="because")[0])
+        self.assertEqual(400, self.refused(minute=None)[0])
+
+    def test_clips_have_their_own_daily_quota(self):
+        self.cfg.daily_device_bytes = 10
+        self.cfg.daily_dashcam_bytes = 30
+        self.assertEqual(200, self.clip(b"v" * 20)[0])
+        self.assertEqual(429, self.create(b"w" * 20, kind="dashcam", name="rear.mkv",
+                                          meta={"minute": self.MINUTE, "why": "button"})[0])
+        self.assertEqual(200, self.upload(b"a log", kind="diag", meta={}, name="kmsg.log")[0])
+
+    def test_clips_stop_before_the_share_runs_short(self):
+        self.cfg.min_free_dashcam_bytes = 10 ** 18
+        self.assertEqual(507, self.refused()[0])
+        self.assertEqual(200, self.upload(b"a log", kind="diag", meta={}, name="kmsg.log")[0])
+
+    def test_a_partial_nobody_finishes_goes_after_a_month(self):
+        self.create(b"old", kind="dashcam", name="front.mkv", meta={"minute": self.MINUTE, "why": "button"})
+        partial = os.path.join(self.cfg.dashcam_root, ".partial")
+        for name in os.listdir(partial):
+            os.utime(os.path.join(partial, name), (0, 0))
+        self.create(b"new", kind="dashcam", name="rear.mkv", meta={"minute": self.MINUTE, "why": "button"})
+        self.assertEqual({f"dashcam-{sha(b'new')}.json", f"dashcam-{sha(b'new')}.part"}, set(os.listdir(partial)))
+
+    def test_health_says_whether_clips_are_taken(self):
+        self.assertIs(True, self.call("GET", "/v1/health")[2]["dashcam"])
+        self.cfg.dashcam_root = None
+        self.assertIs(False, self.call("GET", "/v1/health")[2]["dashcam"])
+        self.assertEqual(404, self.create(b"v", kind="dashcam", name="front.mkv",
+                                          meta={"minute": self.MINUTE, "why": "button"})[0])
 
 
 class IdentityTest(Harness):
