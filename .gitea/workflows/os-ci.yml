@@ -36,6 +36,10 @@ jobs:
         run: os/test-milestone.sh
       - name: mainline boot image packer
         run: os/mainline/test-mkboot.sh
+      - name: mainline build script, without the compiler
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq cpio patch
+          os/mainline/test-build.sh
       - name: PR2000 tables match their source
         run: os/mainline/test-pr2000-tables.sh
       - name: XS9922B tables match their source

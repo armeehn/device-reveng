@@ -17,6 +17,26 @@ readonly LLVM_SUFFIX=${LLVM_SUFFIX:--19}   # clang-19, llvm-nm-19 … (Debian's 
 # the bootloader left running (display, USB) on until a driver claims it.
 readonly CMDLINE="console=tty0 loglevel=7 rdinit=/init panic=10 clk_ignore_unused pd_ignore_unused"
 
+# Kconfig changes an option without a word when one above it says otherwise: under a =m parent,
+# =y becomes =m, and the initramfs has no modules. Names each option that came out different.
+check_config() { # fragment, final .config
+  local want option got bad=0
+
+  while IFS= read -r want; do
+    option=${want#"# "}
+    option=${option%%[= ]*}
+    # An option that Kconfig left out altogether is off as well.
+    got=$(grep -E "^(# )?${option}[= ]" "$2" || echo "# $option is not set")
+
+    if [ "$got" != "$want" ]; then
+      echo "$(basename "$1") asks for $want, the kernel gets $got"
+      bad=1
+    fi
+  done < <(grep -E '^(CONFIG_\w+=|# CONFIG_\w+ is not set$)' "$1")
+
+  return "$bad"
+}
+
 [ $# = 4 ] || { sed -n 2,11p "$0"; exit 2; }
 TREE=$1 STOCK=$2 BUSYBOX=$3 OUT=$4
 mkdir -p "$OUT"
@@ -45,6 +65,7 @@ python3 "$HERE/xs9922b-tables.py" > "$TREE/drivers/media/i2c/xs9922b_tables.h"
 
 # 2. kernel and DTB
 make -C "$TREE" -s ARCH=arm64 LLVM="$LLVM_SUFFIX" O="$KBUILD" defconfig gt6eau.config
+check_config "$HERE/gt6eau.config" "$KBUILD/.config"
 make -C "$TREE" -s ARCH=arm64 LLVM="$LLVM_SUFFIX" O="$KBUILD" -j"$(nproc)" Image modules "qcom/$BOARD.dtb"
 
 # 2b. modules and the build id, for a rootfs that boots with this kernel (Riposte OS's gt6
