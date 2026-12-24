@@ -23,7 +23,8 @@ unit, so a failed boot costs a reboot, not a flash.
 | `test-firmware.sh` | `firmware.sh` against fake partitions: paths, names, sums, and a refusal when `wlanmdsp.mbn` or `adsp.mdt` is missing (CI) |
 | `init` | busybox init: USB gadget (ACM + NCM), telnetd, dmesg on the panel |
 | `mkboot_v2.py` | packs a header-v2 boot image with the stock image's addresses |
-| `build.sh` | all of the above from a v6.18 tree, plus `modules/`, `Image`, the DTB and `kernel-build-id` for Riposte OS's `gt6` rootfs; heavy, runs on the build server |
+| `build.sh` | all of the above from a v6.18 tree, plus `modules/`, `Image`, the DTB and `kernel-build-id` for Riposte OS's `gt6` rootfs; heavy, runs on the build server. Stops when the kernel would get an option that differs from `gt6eau.config` |
+| `test-build.sh` | `build.sh` with a fake kernel tree and no compiler: a changed option stops it by name, a second run in one tree works, and `OUT_DIR` may be relative (CI) |
 | `test-mkboot.sh` | the packer keeps the stock fields and page layout (CI) |
 
 ## Bench test
@@ -154,6 +155,26 @@ partitions), `tqftpserv`, `qrtr` tools. The modem is not auto-booted: start it w
   `ADAPTIVE_OCS`. A FIXME in ath10k's `mac.c` says the table may promise more than the firmware
   can do. So try it: join a network, start the hotspot, and see that a phone gets on while the
   link stays
+
+## Storage
+
+The unit stores on UFS. Riposte OS starts from a file on it, `riposte/rootfs.img` on `userdata`,
+and its initramfs has no modules. So every driver on the way there is built in:
+
+    UFS PHY ──► UFS host ──► SCSI disk ──► userdata (ext4) ──► rootfs.img (loop, ext4)
+
+| Option | Why `gt6eau.config` has it |
+|---|---|
+| `PHY_QCOM_QMP`, `PHY_QCOM_QMP_UFS` | the UFS PHY and the menu above it. `defconfig` has the menu as a module, and that turns the PHY into one too: then there is no disk |
+| `QFMT_V2` | ext4's quota flag can be on: stock's fstab asks for it on `userdata`, and in a boot log of 2026-10-01 stock finds it on and switches it off. With the flag, ext4 refuses a read-write mount unless the kernel has this option |
+| `SCSI_UFS_QCOM`, `EXT4_FS`, `F2FS_FS`, `BLK_DEV_LOOP` | the rest of the way |
+
+After a build, `modules.builtin` must name `phy-qcom-qmp-ufs` and `quota_v2`. What else the UFS
+node in the device tree points at (clocks, regulators, the SMMU, the RPM) has its driver built in.
+
+Tried in QEMU on 2026-12-23 with a virtio disk that has a `userdata` partition like stock's: Riposte
+OS's initramfs finds it, mounts it and starts `rootfs.img`. Only the unit can prove that the UFS
+itself comes up. There, `dmesg` should show `scsi host0: ufshcd` and then the partitions of `sda`.
 
 ## Firewall, hotspot and phone internet
 

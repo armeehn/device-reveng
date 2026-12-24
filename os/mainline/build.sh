@@ -17,9 +17,30 @@ readonly LLVM_SUFFIX=${LLVM_SUFFIX:--19}   # clang-19, llvm-nm-19 … (Debian's 
 # the bootloader left running (display, USB) on until a driver claims it.
 readonly CMDLINE="console=tty0 loglevel=7 rdinit=/init panic=10 clk_ignore_unused pd_ignore_unused"
 
+# Kconfig changes an option without a word when one above it says otherwise: under a =m parent,
+# =y becomes =m, and the initramfs has no modules. Names each option that came out different.
+check_config() { # fragment, final .config
+  local want option got bad=0
+
+  while IFS= read -r want; do
+    option=${want#"# "}
+    option=${option%%[= ]*}
+    # An option that Kconfig left out altogether is off as well.
+    got=$(grep -E "^(# )?${option}[= ]" "$2" || echo "# $option is not set")
+
+    if [ "$got" != "$want" ]; then
+      echo "$(basename "$1") asks for $want, the kernel gets $got"
+      bad=1
+    fi
+  done < <(grep -E '^(CONFIG_\w+=|# CONFIG_\w+ is not set$)' "$1")
+
+  return "$bad"
+}
+
 [ $# = 4 ] || { sed -n 2,11p "$0"; exit 2; }
 TREE=$1 STOCK=$2 BUSYBOX=$3 OUT=$4
 mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)   # make -C reads a relative O= from inside the kernel tree
 KBUILD="$OUT/kbuild"
 
 # 1. the board: DTS and config fragment go into the tree, the DTB into its Makefile
@@ -28,13 +49,16 @@ cp "$HERE/gt6eau.config" "$TREE/arch/arm64/configs/"
 MK="$TREE/arch/arm64/boot/dts/qcom/Makefile"
 grep -q "$BOARD.dtb" "$MK" || echo "dtb-\$(CONFIG_ARCH_QCOM)	+= $BOARD.dtb" >> "$MK"
 
-# 1b. our driver patches (panel variant, PM6125 PWM). A patch already in the tree is skipped
-# (a reverse dry run applies cleanly); --forward alone would re-apply the hunks it cannot
-# match as reversed and duplicate them. One that neither applies nor is in fails the build.
-for p in "$HERE"/*.patch; do
-  if patch -d "$TREE" -p1 -R --dry-run --silent < "$p" >/dev/null 2>&1; then
-    continue
+# 1b. our driver patches (panel variant, PM6125 PWM). An earlier run may have left them in the
+# tree, and a patch that another one sits on no longer looks applied: --forward would then fail,
+# or put its lines in twice. So take out what is in, last one first, and put them all in again.
+patches=("$HERE"/*.patch)
+for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+  if patch -d "$TREE" -p1 -R --dry-run --silent < "${patches[i]}" >/dev/null 2>&1; then
+    patch -d "$TREE" -p1 -R --silent --no-backup-if-mismatch < "${patches[i]}"
   fi
+done
+for p in "${patches[@]}"; do
   patch -d "$TREE" -p1 --forward --silent --no-backup-if-mismatch -r - < "$p" || { echo "$p does not apply"; exit 1; }
 done
 
@@ -45,6 +69,7 @@ python3 "$HERE/xs9922b-tables.py" > "$TREE/drivers/media/i2c/xs9922b_tables.h"
 
 # 2. kernel and DTB
 make -C "$TREE" -s ARCH=arm64 LLVM="$LLVM_SUFFIX" O="$KBUILD" defconfig gt6eau.config
+check_config "$HERE/gt6eau.config" "$KBUILD/.config"
 make -C "$TREE" -s ARCH=arm64 LLVM="$LLVM_SUFFIX" O="$KBUILD" -j"$(nproc)" Image modules "qcom/$BOARD.dtb"
 
 # 2b. modules and the build id, for a rootfs that boots with this kernel (Riposte OS's gt6
