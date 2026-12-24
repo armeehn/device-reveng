@@ -156,6 +156,26 @@ partitions), `tqftpserv`, `qrtr` tools. The modem is not auto-booted: start it w
   can do. So try it: join a network, start the hotspot, and see that a phone gets on while the
   link stays
 
+## Storage
+
+The unit stores on UFS. Riposte OS starts from a file on it, `riposte/rootfs.img` on `userdata`,
+and its initramfs has no modules. So every driver on the way there is built in:
+
+    UFS PHY ──► UFS host ──► SCSI disk ──► userdata (ext4) ──► rootfs.img (loop, ext4)
+
+| Option | Why `gt6eau.config` has it |
+|---|---|
+| `PHY_QCOM_QMP`, `PHY_QCOM_QMP_UFS` | the UFS PHY and the menu above it. `defconfig` has the menu as a module, and that turns the PHY into one too: then there is no disk |
+| `QFMT_V2` | ext4's quota flag can be on: stock's fstab asks for it on `userdata`, and in a boot log of 2026-10-01 stock finds it on and switches it off. With the flag, ext4 refuses a read-write mount unless the kernel has this option |
+| `SCSI_UFS_QCOM`, `EXT4_FS`, `F2FS_FS`, `BLK_DEV_LOOP` | the rest of the way |
+
+After a build, `modules.builtin` must name `phy-qcom-qmp-ufs` and `quota_v2`. What else the UFS
+node in the device tree points at (clocks, regulators, the SMMU, the RPM) has its driver built in.
+
+Tried in QEMU on 2026-12-23 with a virtio disk that has a `userdata` partition like stock's: Riposte
+OS's initramfs finds it, mounts it and starts `rootfs.img`. Only the unit can prove that the UFS
+itself comes up. There, `dmesg` should show `scsi host0: ufshcd` and then the partitions of `sda`.
+
 ## Firewall, hotspot and phone internet
 
 Riposte OS needs these options, and arm64 `defconfig` leaves them out. They are built as modules,
