@@ -114,7 +114,8 @@ firmware inside the modem DSP, and Bluetooth on a UART. Evidence, all from the s
 
 The bindings come from SM6115 (Qualcomm RB2): same modem resources and the same five rails.
 Defconfig already builds every driver as a module (`QCOM_Q6V5_PAS`, `QCOM_RMTFS_MEM`,
-`QRTR_SMD`, `QCOM_PD_MAPPER`, `ATH10K_SNOC`, `BT_HCIUART_QCA`), so `gt6eau.config` gains nothing.
+`QRTR_SMD`, `QCOM_PD_MAPPER`, `ATH10K_SNOC`, `BT_HCIUART_QCA`). `gt6eau.config` adds only what runs
+on top of them (Firewall, hotspot and phone internet, below).
 
 ### Firmware
 
@@ -148,6 +149,32 @@ partitions), `tqftpserv`, `qrtr` tools. The modem is not auto-booted: start it w
   as `board.bin` when linux-firmware's `board-2.bin` has no entry for the chip's board id
 - the BT UART pins (stock pulls copied), baud 3.2 Mbit/s, and no enable GPIO (stock has none)
 - BT call audio: the stock path is SLIMbus to the ADSP (BTFM), not described here (Audio, below)
+- whether the Wi-Fi runs a client and a hotspot at once. `iw phy`, "valid interface combinations",
+  prints ath10k's own table: both on one channel, or on two if the firmware reports
+  `ADAPTIVE_OCS`. A FIXME in ath10k's `mac.c` says the table may promise more than the firmware
+  can do. So try it: join a network, start the hotspot, and see that a phone gets on while the
+  link stays
+
+## Firewall, hotspot and phone internet
+
+Riposte OS needs these options, and arm64 `defconfig` leaves them out. They are built as modules,
+and the kernel loads each one when a rule or BlueZ first asks for it.
+
+| Option | Modules | What needs it |
+|---|---|---|
+| `NF_TABLES`, `NF_TABLES_INET` | `nf_tables` | every rule file; `openauto-guard.nft` and `hotspot-guard.nft` need no more |
+| `NFT_NAT` | `nft_chain_nat`, `nf_nat` (`nft_nat` comes along, unused) | the nat chain in `hotspot-nat.nft` |
+| `NFT_MASQ` | `nft_masq` | `masquerade` in that file: the passengers share the car's one address |
+| `NFT_CT` | `nft_ct` | `ct state` in NetworkManager's rules for a hotspot on the whole card, and in Tailscale's |
+| `NFT_REJECT` | `nft_reject`, `nft_reject_ipv4` | `reject` in the same NetworkManager rules |
+| `BT_BNEP` | `bnep` | `bnep0`, a paired phone's internet over Bluetooth |
+
+`nf_conntrack`, under NAT and `ct`, is in `defconfig`.
+
+Tried in QEMU on 2026-12-23, with this kernel under Riposte OS's root image: both hotspot files
+load, a passenger gets out through NAT, NetworkManager's rules load, and BlueZ finds BNEP. With
+one of these modules kept out, what needs it fails. NetworkManager calls a hotspot "activated"
+even when none of its rules loaded, so look at `nft list ruleset`, not at its state.
 
 ## Audio
 
