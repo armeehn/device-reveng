@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# build.sh without the compiler: a fake kernel tree, a fake make and a patch of the test's own.
-# An option that Kconfig changed must stop the build, by name, before anything is compiled.
+# build.sh without the compiler: a fake kernel tree, a fake make and patches of the test's own.
+# An option that Kconfig changed must stop the build, by name, before anything is compiled. A
+# second run in one tree must work, and OUT_DIR may be relative.
 # Needs python3, patch and cpio.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -17,7 +18,10 @@ touch "$T/mainline/$BOARD.dts" "$T"/mainline/{pr2000,xs9922b}-tables.py "$T/stoc
   "$T/tree/arch/arm64/boot/dts/qcom/Makefile"
 echo 'import sys; open(sys.argv[6], "w").write("boot image")' > "$T/mainline/mkboot_v2.py"
 
-printf '%s\n' one two three four five six > "$T/tree/driver.c"
+# Two patches. The second changes a line of the first, as camss-vc-per-rdi.patch does to
+# camss-sm6125.patch.
+driver() { printf '%s\n' one two three "$@" four five six; }
+driver > "$T/tree/driver.c"
 cat > "$T/mainline/a-driver.patch" <<'PATCH'
 --- a/driver.c
 +++ b/driver.c
@@ -26,6 +30,19 @@ cat > "$T/mainline/a-driver.patch" <<'PATCH'
  two
  three
 +from a
+ four
+ five
+ six
+PATCH
+cat > "$T/mainline/b-driver.patch" <<'PATCH'
+--- a/driver.c
++++ b/driver.c
+@@ -1,7 +1,7 @@
+ one
+ two
+ three
+-from a
++from a, changed by b
  four
  five
  six
@@ -86,4 +103,26 @@ stops 's/^CONFIG_PHY=y/CONFIG_PHY=m/' 'gt6eau.config asks for CONFIG_PHY=y, the 
 stops '/^CONFIG_NFT/d' 'gt6eau.config asks for CONFIG_NFT=m, the kernel gets # CONFIG_NFT is not set'
 stops 's/^# CONFIG_AUTOSELECT.*/CONFIG_AUTOSELECT=y/' \
   'gt6eau.config asks for # CONFIG_AUTOSELECT is not set, the kernel gets CONFIG_AUTOSELECT=y'
+
+# The runs above shared one tree: both patches are in it, once each.
+patched() { driver 'from a, changed by b' | cmp -s - "$T/tree/driver.c"; }
+patched || fail "after several runs the tree holds: $(cat "$T/tree/driver.c")"
+
+# A run that was cut off between the two patches leaves only the first one in.
+echo > "$T/kconfig"
+driver 'from a' > "$T/tree/driver.c"
+build && patched || fail "after a cut-off run: $(cat "$T/log" "$T/tree/driver.c")"
+
+# A tree that a patch does not fit still stops the build, by the patch's name.
+echo 'another driver' > "$T/tree/driver.c"
+if build; then fail "a patch that does not fit went unnoticed"; fi
+grep -q 'a-driver.patch does not apply' "$T/log" || fail "the patch is not named: $(cat "$T/log")"
+driver > "$T/tree/driver.c"
+
+# A relative OUT_DIR counts from where build.sh was called, not from inside the kernel tree.
+mkdir "$T/desk"
+(cd "$T/desk" && "$T/mainline/build.sh" ../tree ../stock.img ../busybox out > "$T/log" 2>&1) ||
+  fail "relative paths: $(cat "$T/log")"
+[ -s "$T/desk/out/boot-mainline.img" ] && [ -d "$T/desk/out/kbuild" ] || fail "relative OUT_DIR: nothing in it"
+[ ! -e "$T/tree/out" ] || fail "relative OUT_DIR: built inside the kernel tree"
 echo "BUILD PASS"

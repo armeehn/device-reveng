@@ -24,7 +24,7 @@ unit, so a failed boot costs a reboot, not a flash.
 | `init` | busybox init: USB gadget (ACM + NCM), telnetd, dmesg on the panel |
 | `mkboot_v2.py` | packs a header-v2 boot image with the stock image's addresses |
 | `build.sh` | all of the above from a v6.18 tree, plus `modules/`, `Image`, the DTB and `kernel-build-id` for Riposte OS's `gt6` rootfs; heavy, runs on the build server. Stops when the kernel would get an option that differs from `gt6eau.config` |
-| `test-build.sh` | `build.sh` with a fake kernel tree and no compiler: a changed option stops it by name (CI) |
+| `test-build.sh` | `build.sh` with a fake kernel tree and no compiler: a changed option stops it by name, a second run in one tree works, and `OUT_DIR` may be relative (CI) |
 | `test-mkboot.sh` | the packer keeps the stock fields and page layout (CI) |
 
 ## Bench test

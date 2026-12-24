@@ -40,6 +40,7 @@ check_config() { # fragment, final .config
 [ $# = 4 ] || { sed -n 2,11p "$0"; exit 2; }
 TREE=$1 STOCK=$2 BUSYBOX=$3 OUT=$4
 mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)   # make -C reads a relative O= from inside the kernel tree
 KBUILD="$OUT/kbuild"
 
 # 1. the board: DTS and config fragment go into the tree, the DTB into its Makefile
@@ -48,13 +49,16 @@ cp "$HERE/gt6eau.config" "$TREE/arch/arm64/configs/"
 MK="$TREE/arch/arm64/boot/dts/qcom/Makefile"
 grep -q "$BOARD.dtb" "$MK" || echo "dtb-\$(CONFIG_ARCH_QCOM)	+= $BOARD.dtb" >> "$MK"
 
-# 1b. our driver patches (panel variant, PM6125 PWM). A patch already in the tree is skipped
-# (a reverse dry run applies cleanly); --forward alone would re-apply the hunks it cannot
-# match as reversed and duplicate them. One that neither applies nor is in fails the build.
-for p in "$HERE"/*.patch; do
-  if patch -d "$TREE" -p1 -R --dry-run --silent < "$p" >/dev/null 2>&1; then
-    continue
+# 1b. our driver patches (panel variant, PM6125 PWM). An earlier run may have left them in the
+# tree, and a patch that another one sits on no longer looks applied: --forward would then fail,
+# or put its lines in twice. So take out what is in, last one first, and put them all in again.
+patches=("$HERE"/*.patch)
+for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+  if patch -d "$TREE" -p1 -R --dry-run --silent < "${patches[i]}" >/dev/null 2>&1; then
+    patch -d "$TREE" -p1 -R --silent --no-backup-if-mismatch < "${patches[i]}"
   fi
+done
+for p in "${patches[@]}"; do
   patch -d "$TREE" -p1 --forward --silent --no-backup-if-mismatch -r - < "$p" || { echo "$p does not apply"; exit 1; }
 done
 
